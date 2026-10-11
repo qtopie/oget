@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,8 @@ type Downloader struct {
 	Config         *Config
 	TotalProcessed int64 // Atomic counter for progress
 	TotalSize      int64 // Total size of all files
+	FailedChunks   int64 // Atomic counter for failed chunks
+	LastError      error
 
 	// Description is shown as the progress bar label (e.g. "Downloading jaeger").
 	// If empty, defaults to "Downloading".
@@ -162,6 +165,10 @@ func (d *Downloader) spawnWorker(ctx context.Context, wg *sync.WaitGroup) {
 				} else {
 					log.Printf("Chunk %d for %s exceeded max retries (%d), file may be corrupt",
 						task.ChunkID, task.FileID, MaxFetchRetries)
+					atomic.AddInt64(&d.FailedChunks, 1)
+					d.mu.Lock()
+					d.LastError = err
+					d.mu.Unlock()
 					// Only mark complete after exhausting retries — last resort to avoid hang.
 					if task.OnChunkComplete != nil {
 						task.OnChunkComplete(task.ChunkID, "error")
@@ -190,6 +197,12 @@ func (d *Downloader) PrepareAllTasks(ctx context.Context) ([]*ChunkTask, []*Requ
 			}
 			hfFiles, err := ResolveHFModelFiles(ctx, spec, d.Config)
 			if err != nil {
+				if strings.Contains(u, "/resolve/") && spec.Target != "" {
+					endpoint := GetHFEndpoint(d.Config)
+					directURL := fmt.Sprintf("%s/%s/resolve/%s/%s", endpoint, spec.Repo, spec.Revision, spec.Target)
+					resolvedURLs = append(resolvedURLs, directURL)
+					continue
+				}
 				return nil, nil, fmt.Errorf("failed to resolve HuggingFace model %s: %w", u, err)
 			}
 			resolvedURLs = append(resolvedURLs, hfFiles...)
@@ -210,6 +223,9 @@ func (d *Downloader) PrepareAllTasks(ctx context.Context) ([]*ChunkTask, []*Requ
 
 		if err := req.PrepareTasks(ctx); err != nil {
 			log.Printf("Warning: failed to prepare tasks for %s: %v", u, err)
+			d.mu.Lock()
+			d.LastError = err
+			d.mu.Unlock()
 			continue
 		}
 		
@@ -237,6 +253,17 @@ func (d *Downloader) Download(ctx context.Context) {
 	allTasks, requesters, err := d.PrepareAllTasks(ctx)
 	if err != nil {
 		log.Printf("Error: %v", err)
+		d.mu.Lock()
+		d.LastError = err
+		d.mu.Unlock()
+		return
+	}
+	if len(allTasks) == 0 {
+		d.mu.Lock()
+		if d.LastError == nil {
+			d.LastError = fmt.Errorf("no download tasks found or probing failed")
+		}
+		d.mu.Unlock()
 		return
 	}
 
