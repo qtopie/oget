@@ -27,15 +27,18 @@ type Prober interface {
 
 // Requester manages probing and task creation for a single resource.
 type Requester struct {
-	Resource        string
-	Fetcher         Fetcher
-	Prober          Prober
-	Config          *Config
-	OnProgress      func(int)
-	OnChunkComplete func(int, string)
-	SubmitTask      func(...*ChunkTask)
-	storages        []StorageHandler // tracked for Sync/Close on cleanup
+	Resource         string
+	Fetcher          Fetcher
+	Prober           Prober
+	Config           *Config
+	OnProgress       func(int)
+	OnChunkComplete  func(int, string)
+	SubmitTask       func(...*ChunkTask)
+	TotalFileSize    int64
+	InitialProcessed int64
+	storages         []StorageHandler // tracked for Sync/Close on cleanup
 }
+
 
 func NewRequester(resource string, config *Config) *Requester {
 	if config == nil {
@@ -136,7 +139,13 @@ func (r *Requester) PrepareTasks(ctx context.Context) error {
 	log.Printf("Preparing tasks for %s (%s, size: %s, progress: %.2f%%)",
 		r.Resource, fileName, humanizeSize(length), state.PercentComplete())
 
+	r.TotalFileSize = length
+	if state != nil {
+		r.InitialProcessed = state.CompletedBytes()
+	}
+
 	var storage StorageHandler
+
 	if !isBitTorrent && !isVideoStream {
 		file, err := os.OpenFile(fileName, os.O_CREATE|os.O_RDWR, 0666)
 		if err != nil {

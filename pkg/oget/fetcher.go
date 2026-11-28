@@ -229,6 +229,7 @@ func NewHttpFetcher(config *Config) *HttpFetcher {
 		DialContext:           dialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   time.Duration(config.Timeout) * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -269,15 +270,8 @@ type hybridRoundTripper struct {
 }
 
 func (h *hybridRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Scheme != "https" || h.h3 == nil {
-		return h.h12.RoundTrip(req)
-	}
-
-	res, err := h.h3.RoundTrip(req)
-	if err == nil {
-		return res, nil
-	}
-
+	// Prioritize reliable HTTP/2 and HTTP/1.1 over TCP with BBR.
+	// HTTP/3 (QUIC/UDP) is frequently blackholed or throttled by intermediate firewalls.
 	return h.h12.RoundTrip(req)
 }
 

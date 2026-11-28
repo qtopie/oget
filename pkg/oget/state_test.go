@@ -63,10 +63,17 @@ func TestDownloadState(t *testing.T) {
 		t.Error("reloaded state: expected chunk 1 to be incomplete")
 	}
 
-	// 7. Verify PercentComplete
+	// 7. Verify PercentComplete and CompletedBytes
 	percent := reloaded.PercentComplete()
 	expected := 30.0 // 3 out of 10 chunks
 	if percent != expected {
 		t.Errorf("expected %.1f%% complete, got %.1f%%", expected, percent)
 	}
+
+	completedBytes := reloaded.CompletedBytes()
+	expectedBytes := int64(3 * 1024 * 1024) // 3 chunks * 1MB
+	if completedBytes != expectedBytes {
+		t.Errorf("expected %d bytes complete, got %d", expectedBytes, completedBytes)
+	}
 }
+

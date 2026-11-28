@@ -204,6 +204,33 @@ func (s *DownloadState) PercentComplete() float64 {
 	return float64(count) / float64(numChunks) * 100
 }
 
+// CompletedBytes calculates the total number of bytes completed in the bitset.
+func (s *DownloadState) CompletedBytes() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.FileSize <= 0 || s.bitset == nil {
+		return 0
+	}
+
+	numChunks := int((s.FileSize + s.ChunkSize - 1) / s.ChunkSize)
+	var completed int64
+	for i := 0; i < numChunks; i++ {
+		byteIdx := i / 8
+		bitIdx := uint(i % 8)
+		if byteIdx < len(s.bitset.data) && (s.bitset.data[byteIdx]&(1<<bitIdx)) != 0 {
+			if i == numChunks-1 {
+				chunkLen := s.FileSize - int64(i)*s.ChunkSize
+				completed += chunkLen
+			} else {
+				completed += s.ChunkSize
+			}
+		}
+	}
+	return completed
+}
+
+
 // Save writes the metadata part to the file using CBOR.
 func (s *DownloadState) Save() error {
 	s.mu.RLock()

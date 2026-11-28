@@ -67,7 +67,7 @@ func (d *Downloader) getHostQueue(host string) chan *ChunkTask {
 		return q.(chan *ChunkTask)
 	}
 
-	q := make(chan *ChunkTask, 100)
+	q := make(chan *ChunkTask, 1024)
 	d.hostQueues.Store(host, q)
 	d.hostKeys = append(d.hostKeys, host)
 	return q
@@ -85,7 +85,14 @@ func (d *Downloader) addTask(tasks ...*ChunkTask) {
 	}
 	q := d.getHostQueue(host)
 	for _, t := range tasks {
-		q <- t
+		select {
+		case q <- t:
+		default:
+			// Non-blocking fallback to avoid deadlock when workers retry tasks
+			go func(task *ChunkTask) {
+				q <- task
+			}(t)
+		}
 	}
 }
 
@@ -229,15 +236,23 @@ func (d *Downloader) PrepareAllTasks(ctx context.Context) ([]*ChunkTask, []*Requ
 			continue
 		}
 		
-		for _, t := range urlTasks {
-			if t.Length > 0 {
-				atomic.AddInt64(&d.TotalSize, t.Length)
+		if req.TotalFileSize > 0 {
+			atomic.AddInt64(&d.TotalSize, req.TotalFileSize)
+		} else {
+			for _, t := range urlTasks {
+				if t.Length > 0 {
+					atomic.AddInt64(&d.TotalSize, t.Length)
+				}
 			}
+		}
+		if req.InitialProcessed > 0 {
+			atomic.AddInt64(&d.TotalProcessed, req.InitialProcessed)
 		}
 		allTasks = append(allTasks, urlTasks...)
 		requesters = append(requesters, req)
 	}
 	return allTasks, requesters, nil
+
 }
 
 // Download starts the download process with Adaptive Concurrency Control.
@@ -317,7 +332,7 @@ func (d *Downloader) Download(ctx context.Context) {
 			tasksWg.Done()
 		}
 	}
-	d.addTask(allTasks...)
+	go d.addTask(allTasks...)
 
 
 	// 3. Bandwidth Auto-Tuner
