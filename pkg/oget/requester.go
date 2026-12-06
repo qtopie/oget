@@ -3,9 +3,10 @@ package oget
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,6 +19,7 @@ type ResourceMetadata struct {
 	Size         int64
 	ETag         string
 	LastModified string
+	AcceptRanges bool
 }
 
 // Prober defines the interface for resource discovery.
@@ -36,6 +38,8 @@ type Requester struct {
 	SubmitTask       func(...*ChunkTask)
 	TotalFileSize    int64
 	InitialProcessed int64
+	ETag             string
+	LastModified     string
 	storages         []StorageHandler // tracked for Sync/Close on cleanup
 }
 
@@ -88,6 +92,8 @@ func (r *Requester) PrepareTasks(ctx context.Context) error {
 	length := meta.Size
 	etag := meta.ETag
 	lastModified := meta.LastModified
+	r.ETag = etag
+	r.LastModified = lastModified
 
 	fileName := parseFileName(r.Resource)
 	if r.Config != nil && r.Config.OutputDir != "" && r.Config.OutputDir != "." {
@@ -221,8 +227,8 @@ func (r *Requester) PrepareTasks(ctx context.Context) error {
 		return nil
 	}
 
-	if length <= 0 {
-		// Single task for unknown length (no resume support for unknown length yet)
+	if length <= 0 || (!meta.AcceptRanges && length > RangeSize) {
+		// Single task when length is unknown or the server does not support Range requests.
 		task := NewChunkTask()
 		task.FileID = fileName
 		task.ChunkID = 0
@@ -306,26 +312,76 @@ func NewHttpProber(config *Config) *HttpProber {
 	return &HttpProber{Config: config}
 }
 
-func (p *HttpProber) httpClient() *http.Client {
-	transport := &http.Transport{}
-	if p.Config != nil && p.Config.ProxyURL != "" {
-		if proxyURL, err := url.Parse(p.Config.ProxyURL); err == nil {
-			transport.Proxy = http.ProxyURL(proxyURL)
-		}
+func (p *HttpProber) newHTTPClient() (*http.Client, *http.Transport) {
+	proxyURL := ""
+	if p.Config != nil {
+		proxyURL = p.Config.ProxyURL
+	}
+	totalTimeout, dialTimeout, headerTimeout := httpTimeoutsFromConfig(p.Config)
+	proxyFunc, _ := resolveProxyFunc(proxyURL)
+	dialer := &net.Dialer{
+		Timeout:       dialTimeout,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 300 * time.Millisecond,
+	}
+	transport := &http.Transport{
+		Proxy:                 proxyFunc,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   dialTimeout,
+		ResponseHeaderTimeout: headerTimeout,
 	}
 	return &http.Client{
-		Timeout:   time.Second * time.Duration(p.Config.Timeout),
+		Timeout:   totalTimeout,
 		Transport: transport,
+	}, transport
+}
+
+func (p *HttpProber) httpClient() *http.Client {
+	client, _ := p.newHTTPClient()
+	return client
+}
+
+func parseContentRangeTotal(headerVal string) (int64, bool) {
+	if headerVal == "" {
+		return 0, false
 	}
+	var start, end, total int64
+	if n, err := fmt.Sscanf(headerVal, "bytes %d-%d/%d", &start, &end, &total); err == nil && n == 3 && total > 0 {
+		return total, true
+	}
+	return 0, false
 }
 
 func (p *HttpProber) Probe(ctx context.Context, url string) (*ResourceMetadata, error) {
-	client := p.httpClient()
+	totalTimeout, _, _ := httpTimeoutsFromConfig(p.Config)
+	probeCtx := ctx
+	var cancel context.CancelFunc
+	if totalTimeout > 0 {
+		probeCtx, cancel = context.WithTimeout(ctx, totalTimeout)
+		defer cancel()
+	}
+
+	client, transport := p.newHTTPClient()
+	defer transport.CloseIdleConnections()
+
+	var customHeaders map[string]string
+	if p.Config != nil {
+		customHeaders = p.Config.Headers
+	}
 
 	extractMeta := func(resp *http.Response) *ResourceMetadata {
 		meta := &ResourceMetadata{
 			ETag:         resp.Header.Get("ETag"),
 			LastModified: resp.Header.Get("Last-Modified"),
+			AcceptRanges: resp.StatusCode == http.StatusPartialContent || strings.EqualFold(strings.TrimSpace(resp.Header.Get("Accept-Ranges")), "bytes"),
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			if total, ok := parseContentRangeTotal(resp.Header.Get("Content-Range")); ok {
+				meta.Size = total
+				meta.AcceptRanges = true
+				return meta
+			}
 		}
 		if attr := resp.Header.Get("Content-Length"); attr != "" {
 			if l, err := strconv.ParseInt(attr, 10, 64); err == nil {
@@ -335,64 +391,112 @@ func (p *HttpProber) Probe(ctx context.Context, url string) (*ResourceMetadata, 
 		return meta
 	}
 
-	// 1. Try HEAD with Range (most efficient for probing)
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-	if err == nil {
-		req.Header.Set("User-Agent", "oget/"+Version)
-		req.Header.Set("Range", "bytes=0-0")
-		resp, err := client.Do(req)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusPartialContent {
-				meta := extractMeta(resp)
-				contentRange := resp.Header.Get("Content-Range")
-				if contentRange != "" {
-					var start, end, total int64
-					fmt.Sscanf(contentRange, "bytes %d-%d/%d", &start, &end, &total)
-					meta.Size = total
-					return meta, nil
+	doProbe := func(method string, extraHeaders map[string]string, forceIdentity bool) (*http.Response, error) {
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := probeCtx.Err(); err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequestWithContext(probeCtx, method, url, nil)
+			if err != nil {
+				return nil, err
+			}
+			applyDefaultHTTPHeaders(req.Header, customHeaders, forceIdentity)
+			for k, v := range extraHeaders {
+				req.Header.Set(k, v)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				lastErr = err
+				if attempt == 0 && probeCtx.Err() == nil {
+					if sleepWithContext(probeCtx, 200*time.Millisecond) != nil {
+						return nil, probeCtx.Err()
+					}
+					continue
 				}
+				return nil, lastErr
+			}
+			if attempt == 0 && isRetryableHTTPStatus(resp.StatusCode) && probeCtx.Err() == nil {
+				backoff := parseRetryAfter(resp.Header.Get("Retry-After"))
+				if backoff == 0 {
+					backoff = 200 * time.Millisecond
+				}
+				resp.Body.Close()
+				if sleepWithContext(probeCtx, backoff) != nil {
+					return nil, probeCtx.Err()
+				}
+				continue
+			}
+			return resp, nil
+		}
+		return nil, lastErr
+	}
+
+	// 1. Try HEAD with Range + identity encoding (gets Content-Range even behind CDN compression).
+	if resp, err := doProbe(http.MethodHead, map[string]string{"Range": "bytes=0-0"}, true); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("resource not found (404): %s", url)
+		}
+		if resp.StatusCode == http.StatusPartialContent {
+			meta := extractMeta(resp)
+			if meta.Size > 0 {
+				return meta, nil
+			}
+		}
+		if resp.StatusCode == http.StatusOK {
+			meta := extractMeta(resp)
+			if meta.Size > 0 {
+				return meta, nil
 			}
 		}
 	}
 
-	// 2. Try standard HEAD
-	req, err = http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-	if err == nil {
-		req.Header.Set("User-Agent", "oget/"+Version)
-		resp, err := client.Do(req)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return extractMeta(resp), nil
+	if err := probeCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	// 2. Fallback to GET with Range=0-0 + identity (handles blocked HEAD or CDN gzip stripping Content-Length).
+	var step2Err error
+	var step2Status int
+	if resp, err := doProbe(http.MethodGet, map[string]string{"Range": "bytes=0-0"}, true); err == nil {
+		_, _ = io.CopyN(io.Discard, resp.Body, 1)
+		resp.Body.Close()
+		step2Status = resp.StatusCode
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("resource not found (404): %s", url)
+		}
+		if resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK {
+			return extractMeta(resp), nil
+		}
+	} else {
+		step2Err = err
+	}
+
+	if err := probeCtx.Err(); err != nil {
+		return nil, err
+	}
+
+	// 3. Last resort plain GET (only if ranged GET failed or returned 416 / non-200/206).
+	if step2Status == 0 || step2Status == http.StatusRequestedRangeNotSatisfiable || (step2Status != http.StatusOK && step2Status != http.StatusPartialContent) {
+		resp, err := doProbe(http.MethodGet, nil, false)
+		if err != nil {
+			if step2Err != nil {
+				return nil, step2Err
 			}
+			return nil, err
+		}
+		_, _ = io.CopyN(io.Discard, resp.Body, 1)
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+			return extractMeta(resp), nil
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("resource not found (404): %s", url)
 		}
 	}
 
-	// 3. Fallback to GET with limit (if HEAD failed or returned 302/405/etc)
-	// We use a limited GET to just see the headers and maybe the first byte
-	req, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "oget/"+Version)
-	// We don't want the whole body yet, just the response headers
-	resp, err := client.Do(req)
-	if err != nil {
-		// If even GET fails, we can't do much
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
-		return extractMeta(resp), nil
-	}
-	
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("resource not found (404): %s", url)
-	}
-
-	// If we got here, we still return what we have (even if Size 0) to allow direct download attempt
 	return &ResourceMetadata{Size: 0}, nil
 }
 

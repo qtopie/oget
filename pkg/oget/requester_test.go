@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,5 +123,139 @@ func TestRequester_PrepareTasks(t *testing.T) {
 
 	if len(tasks) == 0 {
 		t.Errorf("expected tasks, got 0")
+	}
+}
+
+func TestHttpProber_CloudflareHeadRangeIdentity(t *testing.T) {
+	var seenAcceptEncoding, seenRange string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAcceptEncoding = r.Header.Get("Accept-Encoding")
+		seenRange = r.Header.Get("Range")
+		if r.Method == http.MethodHead && seenRange == "bytes=0-0" {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Range", "bytes 0-0/13310")
+			w.Header().Set("Content-Length", "1")
+			w.Header().Set("ETag", `"dncwocvubr4w-a9q"`)
+			w.WriteHeader(http.StatusPartialContent)
+			return
+		}
+		http.Error(w, "unexpected method", http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	cfg := DefaultConfig()
+	cfg.ProxyURL = "direct"
+	prober := NewHttpProber(cfg)
+	meta, err := prober.Probe(context.Background(), server.URL+"/index.json")
+	if err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	if !strings.EqualFold(seenAcceptEncoding, "identity") {
+		t.Fatalf("expected Accept-Encoding: identity on HEAD+Range probe, got %q", seenAcceptEncoding)
+	}
+	if meta.Size != 13310 || !meta.AcceptRanges {
+		t.Fatalf("unexpected metadata: %+v", meta)
+	}
+}
+
+func TestHttpProber_CloudflareWeakETagHeadFallback(t *testing.T) {
+	t.Run("fallback to GET+Range when HEAD returns 200 weak-ETag without Content-Length", func(t *testing.T) {
+		var methods []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			methods = append(methods, r.Method+":"+r.Header.Get("Range"))
+			if r.Method == http.MethodHead {
+				w.Header().Set("ETag", `W/"weak-gzip"`)
+				w.Header().Set("Vary", "Accept-Encoding")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method == http.MethodGet && r.Header.Get("Range") == "bytes=0-0" {
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("Content-Range", "bytes 0-0/2048")
+				w.Header().Set("Content-Length", "1")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, "{")
+				return
+			}
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}))
+		defer server.Close()
+
+		cfg := DefaultConfig()
+		cfg.ProxyURL = "direct"
+		meta, err := NewHttpProber(cfg).Probe(context.Background(), server.URL+"/index.json")
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		if meta.Size != 2048 || !meta.AcceptRanges {
+			t.Fatalf("unexpected metadata: %+v (methods=%v)", meta, methods)
+		}
+	})
+
+	t.Run("chunked EOF fallback without Range or Content-Length returns Size=0", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.Header().Set("ETag", `W/"weak-gzip"`)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				_, _ = io.WriteString(w, `{"plugins":[]}`)
+				fl.Flush()
+			}
+		}))
+		defer server.Close()
+
+		cfg := DefaultConfig()
+		cfg.ProxyURL = "direct"
+		meta, err := NewHttpProber(cfg).Probe(context.Background(), server.URL+"/index.json")
+		if err != nil {
+			t.Fatalf("Probe failed: %v", err)
+		}
+		if meta.Size != 0 || meta.AcceptRanges {
+			t.Fatalf("expected Size=0 AcceptRanges=false, got %+v", meta)
+		}
+	})
+}
+
+type stubProber struct {
+	called bool
+	meta   *ResourceMetadata
+}
+
+func (s *stubProber) Probe(ctx context.Context, resource string) (*ResourceMetadata, error) {
+	s.called = true
+	return s.meta, nil
+}
+
+func TestDownloader_CustomProberOverride(t *testing.T) {
+	const body = "custom-prober-payload"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+
+	outDir := t.TempDir()
+	dl := NewDownloader([]string{server.URL + "/payload.txt"}, 1)
+	dl.Config.OutputDir = outDir
+	dl.Config.ManifestPath = outDir
+	dl.Config.ProxyURL = "direct"
+	dl.Config.AutoTune = false
+	sp := &stubProber{meta: &ResourceMetadata{Size: 0, AcceptRanges: false}}
+	dl.Prober = sp
+	dl.Download(context.Background())
+
+	if !sp.called {
+		t.Fatal("expected custom Downloader.Prober to be invoked")
+	}
+	if dl.FailedChunks != 0 || dl.LastError != nil {
+		t.Fatalf("unexpected download error: failed=%d err=%v", dl.FailedChunks, dl.LastError)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "payload.txt"))
+	if err != nil || string(got) != body {
+		t.Fatalf("got %q (err=%v), want %q", string(got), err, body)
 	}
 }

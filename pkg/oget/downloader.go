@@ -2,6 +2,7 @@ package oget
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -21,8 +22,10 @@ type Downloader struct {
 	Config         *Config
 	TotalProcessed int64 // Atomic counter for progress
 	TotalSize      int64 // Total size of all files
-	FailedChunks   int64 // Atomic counter for failed chunks
-	LastError      error
+	FailedChunks     int64 // Atomic counter for failed chunks
+	LastError        error
+	LastETag         string
+	LastLastModified string
 
 	// Description is shown as the progress bar label (e.g. "Downloading jaeger").
 	// If empty, defaults to "Downloading".
@@ -34,6 +37,7 @@ type Downloader struct {
 
 	// Work Stealing & Connection Reuse support
 	Fetcher    Fetcher
+	Prober     Prober
 	hostQueues sync.Map // map[string]chan *ChunkTask
 	hostKeys   []string
 	mu         sync.RWMutex
@@ -161,8 +165,36 @@ func (d *Downloader) spawnWorker(ctx context.Context, wg *sync.WaitGroup) {
 			err := d.Fetcher.Fetch(ctx, task)
 			if err != nil {
 				log.Printf("Error fetching chunk %d for %s: %v", task.ChunkID, task.FileID, err)
+				failChunk := func() {
+					atomic.AddInt64(&d.FailedChunks, 1)
+					d.mu.Lock()
+					d.LastError = err
+					d.mu.Unlock()
+					if task.OnChunkComplete != nil {
+						task.OnChunkComplete(task.ChunkID, "error")
+					}
+					ReleaseChunkTask(task)
+				}
+
+				if ctx.Err() != nil {
+					failChunk()
+					return
+				}
+
 				task.Retries++
 				if task.Retries < MaxFetchRetries {
+					backoff := 200 * time.Millisecond << (task.Retries - 1)
+					if backoff > 3*time.Second {
+						backoff = 3 * time.Second
+					}
+					var retryErr *retryableHTTPError
+					if errors.As(err, &retryErr) && retryErr.RetryAfter > 0 {
+						backoff = retryErr.RetryAfter
+					}
+					if sleepWithContext(ctx, backoff) != nil {
+						failChunk()
+						return
+					}
 					// Re-enqueue the chunk for retry with the same parameters.
 					// Do NOT call OnChunkComplete — that would mark partial/corrupt data
 					// as complete in the bitset and cause the download to finish with a bad file.
@@ -172,17 +204,11 @@ func (d *Downloader) spawnWorker(ctx context.Context, wg *sync.WaitGroup) {
 				} else {
 					log.Printf("Chunk %d for %s exceeded max retries (%d), file may be corrupt",
 						task.ChunkID, task.FileID, MaxFetchRetries)
-					atomic.AddInt64(&d.FailedChunks, 1)
-					d.mu.Lock()
-					d.LastError = err
-					d.mu.Unlock()
-					// Only mark complete after exhausting retries — last resort to avoid hang.
-					if task.OnChunkComplete != nil {
-						task.OnChunkComplete(task.ChunkID, "error")
-					}
+					failChunk()
 				}
+			} else {
+				ReleaseChunkTask(task)
 			}
-			ReleaseChunkTask(task)
 		}
 	}()
 }
@@ -222,6 +248,9 @@ func (d *Downloader) PrepareAllTasks(ctx context.Context) ([]*ChunkTask, []*Requ
 	for _, u := range d.URLs {
 		req := NewRequester(u, d.Config)
 		req.Fetcher = d.Fetcher
+		if d.Prober != nil {
+			req.Prober = d.Prober
+		}
 
 		var urlTasks []*ChunkTask
 		req.SubmitTask = func(tasks ...*ChunkTask) {
@@ -235,6 +264,14 @@ func (d *Downloader) PrepareAllTasks(ctx context.Context) ([]*ChunkTask, []*Requ
 			d.mu.Unlock()
 			continue
 		}
+		d.mu.Lock()
+		if req.ETag != "" {
+			d.LastETag = req.ETag
+		}
+		if req.LastModified != "" {
+			d.LastLastModified = req.LastModified
+		}
+		d.mu.Unlock()
 		
 		if req.TotalFileSize > 0 {
 			atomic.AddInt64(&d.TotalSize, req.TotalFileSize)

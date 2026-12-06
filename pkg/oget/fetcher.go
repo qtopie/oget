@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -80,14 +82,15 @@ type FileStorageHandler struct {
 }
 
 // ReadAtFrom implements ReadAtFrom by reading into a pooled buffer and calling WriteAt.
+// When count < 0 (unknown/chunked response size), it reads until io.EOF.
 func (f *FileStorageHandler) ReadAtFrom(r io.Reader, off int64, count int64) (int64, error) {
 	buf := bufPool.Get().([]byte)
 	defer bufPool.Put(buf)
 
 	var total int64
-	for total < count {
+	for count < 0 || total < count {
 		toRead := int64(len(buf))
-		if count-total < toRead {
+		if count >= 0 && count-total < toRead {
 			toRead = count - total
 		}
 		nr, er := r.Read(buf[:toRead])
@@ -179,6 +182,135 @@ type HttpFetcher struct {
 	Config *Config
 }
 
+func hasEnvProxyConfigured() bool {
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveProxyFunc returns an http.Transport.Proxy function that preserves
+// per-request NO_PROXY evaluation when falling back to environment variables,
+// and supports explicit "direct"/"none" proxy bypass.
+func resolveProxyFunc(proxyURL string) (func(*http.Request) (*url.URL, error), bool) {
+	trimmed := strings.TrimSpace(proxyURL)
+	if strings.EqualFold(trimmed, "direct") || strings.EqualFold(trimmed, "none") {
+		return nil, false
+	}
+	if trimmed != "" {
+		if pURL, err := url.Parse(trimmed); err == nil {
+			return http.ProxyURL(pURL), true
+		}
+	}
+	return http.ProxyFromEnvironment, hasEnvProxyConfigured()
+}
+
+type retryableHTTPError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *retryableHTTPError) Error() string {
+	return fmt.Sprintf("unexpected status code: %d", e.StatusCode)
+}
+
+func (e *retryableHTTPError) Unwrap() error {
+	return e.Err
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+		520, 521, 522, 523, 524: // Cloudflare origin/edge transient errors
+		return true
+	default:
+		return false
+	}
+}
+
+func parseRetryAfter(val string) time.Duration {
+	const maxRetryAfter = 10 * time.Second
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.Atoi(val); err == nil {
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(val); err == nil {
+		d = time.Until(t)
+	}
+	if d <= 0 {
+		return 0
+	}
+	if d > maxRetryAfter {
+		return maxRetryAfter
+	}
+	return d
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func httpTimeoutsFromConfig(cfg *Config) (totalTimeout, dialTimeout, headerTimeout time.Duration) {
+	if cfg == nil || cfg.Timeout <= 0 {
+		return 30 * time.Second, 15 * time.Second, 15 * time.Second
+	}
+	totalTimeout = time.Duration(cfg.Timeout) * time.Second
+	dialTimeout = totalTimeout
+	if dialTimeout > 15*time.Second {
+		dialTimeout = 15 * time.Second
+	}
+	if dialTimeout < time.Second {
+		dialTimeout = time.Second
+	}
+	headerTimeout = totalTimeout
+	if headerTimeout > 30*time.Second {
+		headerTimeout = 30 * time.Second
+	}
+	if headerTimeout < time.Second {
+		headerTimeout = time.Second
+	}
+	return totalTimeout, dialTimeout, headerTimeout
+}
+
+func applyDefaultHTTPHeaders(h http.Header, custom map[string]string, forceIdentity bool) {
+	hasAE := false
+	for k, v := range custom {
+		h.Set(k, v)
+		if strings.EqualFold(k, "Accept-Encoding") {
+			hasAE = true
+		}
+	}
+	if h.Get("User-Agent") == "" {
+		h.Set("User-Agent", "oget/"+Version)
+	}
+	if h.Get("Accept") == "" {
+		h.Set("Accept", "*/*")
+	}
+	if forceIdentity && !hasAE {
+		// Prevent CDN on-the-fly gzip from breaking byte-range/length contracts.
+		h.Set("Accept-Encoding", "identity")
+	}
+}
+
 // NewHttpFetcher creates a new HttpFetcher with BBR, Keepalive, H2, H3 and Proxy support.
 func NewHttpFetcher(config *Config) *HttpFetcher {
 	if config == nil {
@@ -190,33 +322,18 @@ func NewHttpFetcher(config *Config) *HttpFetcher {
 		os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
 	}
 
-	// Proxy Detection
-	proxyURLStr := config.ProxyURL
-	// Fallback to environment if config is empty
-	if proxyURLStr == "" {
-		if u, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: "http"}}); err == nil && u != nil {
-			proxyURLStr = u.String()
-		}
+	proxyFunc, hasProxy := resolveProxyFunc(config.ProxyURL)
+	if config.Verbose && strings.TrimSpace(config.ProxyURL) != "" {
+		log.Printf("Using proxy setting: %s", config.ProxyURL)
 	}
 
-	var proxyFunc func(*http.Request) (*url.URL, error)
-	hasProxy := false
-	if proxyURLStr != "" {
-		if pURL, err := url.Parse(proxyURLStr); err == nil {
-			proxyFunc = http.ProxyURL(pURL)
-			hasProxy = true
-			if config.Verbose {
-				log.Printf("Using proxy: %s", proxyURLStr)
-			}
-		}
-	} else {
-		proxyFunc = http.ProxyFromEnvironment
-	}
+	_, dialTimeout, headerTimeout := httpTimeoutsFromConfig(config)
 
 	dialer := &net.Dialer{
 		// Removed bbr setting directly, now using setBBR(fd) in Control
-		Timeout:   time.Duration(config.Timeout) * time.Second,
-		KeepAlive: 30 * time.Second,
+		Timeout:       dialTimeout,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 300 * time.Millisecond, // Happy Eyeballs fast IPv6->IPv4 fallback for CDNs
 		Control: func(network, address string, c syscall.RawConn) error {
 			return c.Control(func(fd uintptr) {
 				setBBR(fd)
@@ -231,7 +348,8 @@ func NewHttpFetcher(config *Config) *HttpFetcher {
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   100,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   time.Duration(config.Timeout) * time.Second,
+		TLSHandshakeTimeout:   dialTimeout,
+		ResponseHeaderTimeout: headerTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		TLSClientConfig: &tls.Config{
 			NextProtos: []string{"h2", "http/1.1"},
@@ -285,18 +403,27 @@ func (f *HttpFetcher) Fetch(ctx context.Context, task *ChunkTask) error {
 		return err
 	}
 
-	req.Header.Set("User-Agent", "oget/"+Version)
+	var customHeaders map[string]string
+	if f.Config != nil {
+		customHeaders = f.Config.Headers
+	}
+	forceIdentity := task.Length != -1 || task.Written > 0
+	applyDefaultHTTPHeaders(req.Header, customHeaders, forceIdentity)
+
 	// Resume from task.Written if this is a retry — the first `Written` bytes
 	// were already written to storage by a previous attempt and need not be re-downloaded.
+	sentRangeStart := int64(0)
 	if task.Length != -1 {
 		rangeStart := task.Offset + task.Written
 		rangeEnd := task.Offset + task.Length - 1
 		rangeHeader := fmt.Sprintf("bytes=%d-%d", rangeStart, rangeEnd)
 		req.Header.Set("Range", rangeHeader)
+		sentRangeStart = rangeStart
 	} else if task.Written > 0 {
 		rangeStart := task.Offset + task.Written
 		rangeHeader := fmt.Sprintf("bytes=%d-", rangeStart)
 		req.Header.Set("Range", rangeHeader)
+		sentRangeStart = rangeStart
 	}
 
 	resp, err := f.Client.Do(req)
@@ -305,7 +432,16 @@ func (f *HttpFetcher) Fetch(ctx context.Context, task *ChunkTask) error {
 	}
 	defer resp.Body.Close()
 
+	if sentRangeStart > 0 && resp.StatusCode == http.StatusOK {
+		return fmt.Errorf("server ignored Range header for offset %d (got 200 OK)", sentRangeStart)
+	}
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		if isRetryableHTTPStatus(resp.StatusCode) {
+			return &retryableHTTPError{
+				StatusCode: resp.StatusCode,
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			}
+		}
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
@@ -348,6 +484,10 @@ func (f *HttpFetcher) Fetch(ctx context.Context, task *ChunkTask) error {
 				task.Written = written // save progress for resume
 				return err
 			}
+			break
+		}
+		if task.Length == -1 && n < remaining {
+			// ReadAtFrom swallows io.EOF and returns (total < count, nil).
 			break
 		}
 	}
