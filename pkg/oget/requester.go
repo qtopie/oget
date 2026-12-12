@@ -324,9 +324,10 @@ func (p *HttpProber) newHTTPClient() (*http.Client, *http.Transport) {
 		KeepAlive:     30 * time.Second,
 		FallbackDelay: 300 * time.Millisecond,
 	}
+	dialCtx := resolveDialContext(p.Config, dialer)
 	transport := &http.Transport{
 		Proxy:                 proxyFunc,
-		DialContext:           dialer.DialContext,
+		DialContext:           dialCtx,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   dialTimeout,
 		ResponseHeaderTimeout: headerTimeout,

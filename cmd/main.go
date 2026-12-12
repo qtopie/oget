@@ -29,6 +29,8 @@ func main() {
 	var version bool
 	var checksum bool
 	var dnsServer string
+	var bestIP bool
+	var resolveSpecs headerList
 	var ffmpegPath string
 	var proxyURL string
 	var headers headerList
@@ -63,7 +65,9 @@ func main() {
 	flag.BoolVar(&verbose, "verbose", false, "enable verbose output for dynamic detection")
 	flag.BoolVar(&version, "version", false, "show version information")
 	flag.BoolVar(&checksum, "checksum", false, "enable per-chunk SHA-256 checksum verification")
-	flag.StringVar(&dnsServer, "dns", "", "custom DNS server for BT tracker/peer resolution (e.g. 8.8.8.8 or 8.8.8.8:53)")
+	flag.StringVar(&dnsServer, "dns", "", "custom DNS server for HTTP & BT resolution (e.g. 8.8.8.8 or 8.8.8.8:53)")
+	flag.Var(&resolveSpecs, "resolve", "pin host to IP(s), e.g. -resolve example.com:443:1.2.3.4[,5.6.7.8] (repeatable)")
+	flag.BoolVar(&bestIP, "best-ip", false, "probe candidate IPs concurrently and select the lowest-latency IP")
 	flag.StringVar(&ffmpegPath, "ffmpeg-path", "", "custom path to ffmpeg executable")
 	flag.StringVar(&proxyURL, "proxy", "", "proxy URL (e.g. http://127.0.0.1:7890)")
 	flag.Var(&headers, "H", "custom HTTP header (e.g. -H 'Referer: https://example.com') (can be specified multiple times)")
@@ -103,6 +107,18 @@ func main() {
 	downloader.Config.Verbose = verbose
 	downloader.Config.Checksum = checksum
 	downloader.Config.DNS = dnsServer
+	downloader.Config.BestIP = bestIP
+	if len(resolveSpecs) > 0 {
+		downloader.Config.Resolve = make(map[string][]string)
+		for _, spec := range resolveSpecs {
+			key, ips, err := oget.ParseResolveSpec(spec)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "invalid -resolve %q: %v\n", spec, err)
+				os.Exit(1)
+			}
+			downloader.Config.Resolve[key] = append(downloader.Config.Resolve[key], ips...)
+		}
+	}
 	if ffmpegPath != "" {
 		downloader.Config.FFmpegPath = ffmpegPath
 	}

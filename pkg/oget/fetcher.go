@@ -341,9 +341,11 @@ func NewHttpFetcher(config *Config) *HttpFetcher {
 		},
 	}
 
+	dialCtx := resolveDialContext(config, dialer)
+
 	t1 := &http.Transport{
 		Proxy:                 proxyFunc,
-		DialContext:           dialer.DialContext,
+		DialContext:           dialCtx,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   100,
