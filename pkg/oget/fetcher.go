@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -395,12 +396,52 @@ func (h *hybridRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return h.h12.RoundTrip(req)
 }
 
+func httpStallTimeout(cfg *Config) time.Duration {
+	const defaultStall = 20 * time.Second
+	if cfg == nil || cfg.Timeout <= 0 {
+		return defaultStall
+	}
+	d := time.Duration(cfg.Timeout) * time.Second
+	if d < time.Second {
+		return time.Second
+	}
+	if d < defaultStall {
+		return d
+	}
+	return defaultStall
+}
+
+type stallTimeoutReader struct {
+	r       io.Reader
+	timeout time.Duration
+	onStall func()
+	stalled atomic.Bool
+}
+
+func (s *stallTimeoutReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(s.timeout, func() {
+		s.stalled.Store(true)
+		if s.onStall != nil {
+			s.onStall()
+		}
+	})
+	n, err := s.r.Read(p)
+	timer.Stop()
+	if s.stalled.Load() && err != nil {
+		return n, fmt.Errorf("stream stalled (no data for %s): %w", s.timeout, err)
+	}
+	return n, err
+}
+
 // Fetch executes a single ChunkTask with context support.
 // On partial success (error with written > 0), task.Written is updated so the
 // caller can retry with Range starting from task.Offset+task.Written, skipping
 // bytes already written to storage.
 func (f *HttpFetcher) Fetch(ctx context.Context, task *ChunkTask) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, task.URL, nil)
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, task.URL, nil)
 	if err != nil {
 		return err
 	}
@@ -455,6 +496,14 @@ func (f *HttpFetcher) Fetch(ctx context.Context, task *ChunkTask) error {
 	if f.Config != nil && f.Config.Checksum && task.Written == 0 {
 		h = sha256.New()
 		body = io.TeeReader(resp.Body, h)
+	}
+	body = &stallTimeoutReader{
+		r:       body,
+		timeout: httpStallTimeout(f.Config),
+		onStall: func() {
+			reqCancel()
+			_ = resp.Body.Close()
+		},
 	}
 
 	written := task.Written

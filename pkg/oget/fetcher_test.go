@@ -387,3 +387,69 @@ func TestDownloader_CloudflareRetryAfterBackoff(t *testing.T) {
 	}
 }
 
+func TestDownloader_StalledBodyTriggersResumeRetry(t *testing.T) {
+	part1 := "hello-"
+	part2 := "world!"
+	payload := part1 + part2
+	var getCount int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		attempt := atomic.AddInt32(&getCount, 1)
+		if attempt == 1 {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(part1))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Stall longer than Config.Timeout (1s) so stallTimeoutReader aborts & triggers resume.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(4 * time.Second):
+			}
+			return
+		}
+
+		// Second attempt should resume from bytes=6-
+		wantRange := fmt.Sprintf("bytes=%d-%d", len(part1), len(payload)-1)
+		if gotRange := r.Header.Get("Range"); gotRange != wantRange {
+			t.Errorf("expected Range %q on retry, got %q", wantRange, gotRange)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", len(part1), len(payload)-1, len(payload)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(part2)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(part2))
+	}))
+	defer server.Close()
+
+	outDir := t.TempDir()
+	dl := NewDownloader([]string{server.URL + "/stall.bin"}, 1)
+	dl.Config.OutputDir = outDir
+	dl.Config.ManifestPath = outDir
+	dl.Config.ProxyURL = "direct"
+	dl.Config.AutoTune = false
+	dl.Config.Timeout = 1
+	dl.Fetcher = NewHttpFetcher(dl.Config)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	dl.Download(ctx)
+
+	if dl.FailedChunks != 0 || dl.LastError != nil {
+		t.Fatalf("expected stalled body to recover via retry, failed=%d err=%v", dl.FailedChunks, dl.LastError)
+	}
+	if atomic.LoadInt32(&getCount) < 2 {
+		t.Fatalf("expected >= 2 GET attempts, got %d", getCount)
+	}
+	got, err := os.ReadFile(filepath.Join(outDir, "stall.bin"))
+	if err != nil || string(got) != payload {
+		t.Fatalf("got %q (err=%v), want %q", string(got), err, payload)
+	}
+}
+
